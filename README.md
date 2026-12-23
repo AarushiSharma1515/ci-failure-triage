@@ -1,17 +1,51 @@
-# CI Failure Triage Agent
+# CI Failure Triage
 
 Paste a failing CI build log and get a failure category, the log lines that support it, and a suggested next step.
+Three classifiers are compared on hand-labelled real logs: hand-written rules, a small ML model, and an LLM
+shown similar past failures (retrieval-augmented generation).
 
 **Try it:** _link coming soon_ <!-- TODO: add the deployed demo URL -->
 
 <!-- TODO: add a demo GIF here, e.g. ![demo](docs/demo.gif) -->
 _Demo GIF: coming soon._
 
-> **The classifier is rule-based only.** There is no LLM, no machine learning and no API key involved.
-> It is a list of hand-written keyword/regex rules. It has **not been evaluated on real logs yet**:
-> Phase 2 adds the tools to collect and label real logs; only a first small batch (9 logs) is labelled so far.
+## Where it stands
 
-## What Phase 1 does
+| Part | Status |
+|---|---|
+| Rules (Phase 1) | Done. Used by the demo and the API. |
+| Real logs (Phase 2) | 165 failed-job logs collected from 11 open-source projects; **37 labelled by hand** (target ~150). |
+| ML model (Phase 3) | Done. TF-IDF + logistic regression. Shown in the demo next to the rules. |
+| LLM + retrieval (Phase 4) | Code and tests done (no requests sent in tests). **Not run on real logs yet.** |
+
+### Early results (37 labelled logs)
+
+| Classifier | Correct | Accuracy |
+|---|---|---|
+| Hand-written rules | 9 of 37 | 24% |
+| ML model | 24 of 37 | 65% |
+
+How these were measured: the ML model was scored with 5-fold cross-validation grouped by workflow run
+(`StratifiedGroupKFold`), so no log was predicted by a model trained on a log from the same run.
+The rules were written from the synthetic samples and never tuned on these logs.
+
+Read these as **early numbers**: 37 logs from 7 projects is a small sample, the classes are
+imbalanced (lint/format 11, network/infra 9, test failure 7, compile/build 5, dependency install 4,
+unknown 1; no timeout/flaky or config/permissions yet), and they are not from the frozen test split,
+which will be made once ~150 logs are labelled. The demo computes them live from
+`data/labels/labels.csv` (`app/real_logs.py`).
+
+## What the demo shows
+
+- **Paste a log:** the rules give a category, a confidence score, the evidence lines and a next step;
+  the ML model (trained on all labelled real logs) gives its own category and probability next to it.
+- **Real failures:** a table of the hand-labelled real logs with the human label, the rules' answer
+  and the ML model's cross-validated answer, a scoreboard, a filter (all / ML right, rules wrong /
+  rules right, ML wrong / both wrong) and a *Try it* button that loads the log into the text box.
+  Each row links to the original GitHub run.
+- The LLM + retrieval version is not in the demo; it is evaluated offline (`evals/run_llm_eval.py`).
+
+## What Phase 1 (the rules) does
 
 - Cleans a pasted log: strips ANSI colour codes, normalises line endings, enforces a 200 KB limit.
 - Classifies it into one of 8 categories with transparent regex rules:
@@ -21,11 +55,12 @@ _Demo GIF: coming soon._
   the **names of the rules that fired**, and a short suggested next step.
 - Serves a one-page demo (`/demo`) and a small JSON API.
 
-## What Phase 1 does NOT do
+## What the rules do NOT do
 
-- **No LLM or AI model.** Every answer comes from the regex rules in `triage/rules.py`.
-- **No evaluation yet.** There are no labelled real-world logs, so there is **no accuracy number**.
-  The confidence score is a simple heuristic (formula in `triage/rules.py`), not a calibrated probability.
+- **No AI inside the rules.** Every rules answer comes from the regex rules in `triage/rules.py`
+  (the ML model and the LLM are separate classifiers, see below).
+- **Only early accuracy numbers** (24% on 37 real logs, see above). The confidence score is a simple
+  heuristic (formula in `triage/rules.py`), not a calibrated probability.
 - **Synthetic samples only.** The 16 logs in `data/samples/` are hand-written to look like CI output.
   They are for the demo and unit tests only, **not evaluation data**. The rules and the samples were
   written together, so the tests passing on them says nothing about real-world accuracy.
@@ -34,8 +69,8 @@ _Demo GIF: coming soon._
 ## What Phase 2 adds
 
 Phase 2 adds **tools** for building a real evaluation set. The tools are unit-tested (with a
-mocked GitHub API). Labelling has only just started, so there are **still no accuracy numbers**:
-no dev/test split has been made and the evaluation has not been run on real labels.
+mocked GitHub API). Labelling is in progress (37 of ~150): no dev/test split has been made yet,
+so the only numbers so far are the early cross-validated ones above.
 
 - **Collector** (`collect/fetch_failed_logs.py`): downloads only the *failed jobs'* logs from
   failed GitHub Actions runs, saves the full job log plus the failed step's section, and records
@@ -87,8 +122,14 @@ python -m venv .venv
 # macOS/Linux:         source .venv/bin/activate
 pip install -r requirements.txt
 
-pytest                                   # run the tests
+pytest                                   # run the tests (177)
 uvicorn app.main:app --reload            # start the server
+```
+
+On Windows without activating the venv:
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
 ```
 
 Then open <http://127.0.0.1:8000/demo>. API docs are at <http://127.0.0.1:8000/docs>.
@@ -107,11 +148,13 @@ The image runs as a non-root user and has a `HEALTHCHECK` that calls `/health`.
 
 | Method | Path              | What it does                                                                   |
 |--------|-------------------|--------------------------------------------------------------------------------|
-| POST   | `/triage`         | Body `{"log": "<text>"}`. Returns category, confidence, evidence, rules fired, next step. |
+| POST   | `/triage`         | Body `{"log": "<text>"}`. Returns category, confidence, evidence, rules fired, next step, and `ml` (the ML model's category and probability, or `null` if there are too few labels). |
 | GET    | `/health`         | Always `200` with `{"status": "ok", "model": "rule-based v0"}`.                |
 | GET    | `/categories`     | The 8 categories with descriptions and next steps.                             |
 | GET    | `/samples`        | Names and expected categories of the synthetic samples.                        |
 | GET    | `/samples/{name}` | One synthetic sample log. Only names from `data/samples/index.json` are allowed. |
+| GET    | `/real-logs`      | The hand-labelled real logs with human label, rules and cross-validated ML answers, plus the scores. |
+| GET    | `/real-logs/{id}` | The failed-step text of one labelled real log.                                  |
 | GET    | `/demo`           | The one-page demo.                                                              |
 
 Errors are always JSON like `{"error": "..."}`:
@@ -186,10 +229,11 @@ list of misclassified files, to `evals/results/baseline_<split>.md`.
 - `--split test`: the held-out set; it prints a reminder not to tune rules on these results.
 - `--split all`: every labelled log, ignoring the split.
 
-**There are no results to report yet:** only 9 logs are labelled and no split has been made.
+**No split-based results yet:** 37 logs are labelled and no split has been made. The early
+numbers at the top come from the demo's grouped cross-validation over all 37.
 See `data/labels/README.md` for the format.
 
-### Rules vs ML model (Phase 3, code only)
+### Rules vs ML model (Phase 3)
 
 `triage/ml.py` is a small scikit-learn model: it reads the failed step's section of the log,
 normalises it like the duplicate detector (paths, URLs, IDs and numbers become placeholders,
@@ -204,8 +248,9 @@ logistic regression (`class_weight="balanced"`).
 - `--split test`: one model is trained on all dev logs and predicts each test log once.
 - There is deliberately no `--split all`, because that would mean training on test logs.
 
-**No results yet** for the same reason as above. With ~150 labels the model will still be
-trained on only ~100 logs, so expect its number to move a lot as labels are added.
+**No split-based results yet** for the same reason as above (early number: 65% on 37 logs, see the
+top). With ~150 labels the model will still be trained on only ~100 logs, so expect its number to
+move a lot as labels are added.
 
 ### LLM + retrieval (Phase 4, code only)
 
@@ -249,6 +294,7 @@ triage/            core logic (no web code)
   schemas.py         pydantic request/response models
 app/
   main.py            FastAPI app and endpoints
+  real_logs.py       loads labelled real logs for the demo; cross-validated ML answers per log
   static/demo.html   one-page demo (plain HTML/CSS/JS, no frameworks)
 collect/
   fetch_failed_logs.py   download failed jobs' logs from GitHub (Phase 2 data)
@@ -275,8 +321,9 @@ Dockerfile, .dockerignore, requirements.txt, .env.example
 - **Phase 1 (done):** rule-based baseline, API, demo, tests, CI.
 - **Phase 2 (tools done, labelling in progress: 37 of ~150):** collect and hand-label about 150 real CI logs from
   public repos, with a held-out test set, then report the rule-based baseline's dev/test results.
-- **Phase 3 (code done, waiting for labels):** TF-IDF + logistic regression model and an evaluation
-  script comparing it with the rules on the same logs. Results come once Phase 2's labels and split exist.
+- **Phase 3 (done, early results):** TF-IDF + logistic regression model, shown in the demo, and an
+  evaluation script comparing it with the rules on the same logs. Early result: 65% vs 24% on 37 logs;
+  split-based results come once Phase 2's labels and split exist.
 - **Phase 4 (code done, waiting for labels):** LLM + retrieval (similar labelled past failures shown
   as examples), compared against Phases 1 and 3 on the same logs.
 - **Phase 5:** LangGraph agent, with the evaluation running in CI.
